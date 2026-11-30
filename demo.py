@@ -14,7 +14,9 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -1018,6 +1020,455 @@ def api_html() -> str:
     <table><tr><th>Method</th><th>Path</th><th>Description</th></tr>{rows}</table></div>"""
 
 
+# ---------------------------------------------------------------- Tracker (live webcam)
+#
+# Real-time face tracking built on the SDK's own VideoWorker tracker (FaceSDK_vw_*),
+# exposed by the API server as POST /api/tracker/{start,frame,stop}. Opening the tab
+# starts a session and loads the enrollment gallery as the tracker's 1:N database;
+# each webcam frame is pushed and the tracker returns faces with a stable track id,
+# head pose, age/gender/emotion and the gallery match. Overlays and attributes are
+# each controllable; frames are processed only on this computer.
+
+TRACK_DRAW = ["Bounding box", "Landmarks", "Head pose", "Track ID"]
+TRACK_ATTR_LABELS = ["Age", "Gender", "Emotion"]
+TRACK_BOX_COLOR = (31, 122, 255)     # tracked, not matched to a gallery person
+TRACK_HIT_COLOR = (13, 170, 90)      # matched a gallery person
+TRACK_WEAK_COLOR = (150, 160, 172)   # weak/forming track
+TRACK_DOT_COLOR = (255, 196, 0)
+TRACK_TEXT_BG = (15, 27, 45)
+
+# Shrink a frame to this long side before sending it for detection; 0 sends it as it
+# is. Default 0: measured against this SDK, shrinking loses faces. A 1280x720 frame
+# with a 221x269 face is detected at full size and missed at 960x540, so the detector
+# wants a face far larger than a downscaled webcam frame leaves it. Encoding a smaller
+# frame is cheaper, but not at the price of missing the face, and detection no longer
+# gates the frame rate anyway. Raise it only against a build you have measured.
+TRACK_DETECT_LONG_SIDE = 0
+TRACK_JPEG_QUALITY = 80
+# Webcam poll interval. The reference demo caps its camera thread at 25 fps
+# (frame_fps_limit); display is decoupled from detection, so this is the frame rate.
+TRACK_STREAM_EVERY = 0.04
+# Height of the overlay actually returned to the browser. Gradio writes every output
+# frame to a temp file that the browser then fetches over HTTP, so the frame's pixel
+# size is paid twice per frame: once encoding it, once sending it. The display panel is
+# 360 px tall, so anything larger is thrown away by the browser. An Image output with
+# no format= encodes WebP, and a 1280x720 WebP costs ~75 ms a frame on its own; the
+# same frame at 640x360 JPEG is ~1 ms and about 18 KB. Detection is unaffected: the
+# tracker still gets the full-resolution frame, this only changes what the viewer sees.
+TRACK_DISPLAY_HEIGHT = 360
+# How often the info and status panels are refreshed, in seconds.
+TRACK_PANEL_EVERY = 0.25
+
+_TRACK_TS: list[float] = []
+_TRACK_NAMES: dict[str, str] = {}
+_TRACK_LAST: dict = {"faces": []}
+_TRACK_ATTR_CACHE: dict = {}
+
+# The reference demo (video_recognition_demo) runs three rates at once: a camera thread
+# that pushes frames, VideoWorker's own threads that detect, and a drawing thread that
+# redraws from whatever results exist. Nothing waits for detection to finish.
+#
+# This does the same. The Gradio stream handler only drops its newest frame into a
+# one-slot mailbox and draws the most recent results; a single background thread does
+# the encode and the API round trip. Frames that arrive while that thread is busy
+# replace the pending one instead of queueing, so the display never falls behind the
+# detector and latency cannot accumulate.
+_TRACK_SESSION = requests.Session()
+_TRACK_SLOT: dict = {"frame": None}
+_TRACK_WAKE = threading.Condition()
+_TRACK_RUNNING = False
+_TRACK_THREAD: threading.Thread | None = None
+_TRACK_RESULT: dict = {"faces": [], "scale": 1.0, "error": "", "ms": 0.0}
+_TRACK_RESULT_LOCK = threading.Lock()
+_TRACK_PANEL: dict = {"at": 0.0}
+
+
+def _track_mark() -> float:
+    """Record this frame's time and return the rolling frames-per-second."""
+    _TRACK_TS.append(time.perf_counter())
+    del _TRACK_TS[:-12]
+    if len(_TRACK_TS) < 2:
+        return 0.0
+    span = _TRACK_TS[-1] - _TRACK_TS[0]
+    return (len(_TRACK_TS) - 1) / span if span > 0 else 0.0
+
+
+@lru_cache(maxsize=32)
+def _track_font(size: int):
+    """Cached: the overlay asks for a font per face per frame, and loading one is slow."""
+    try:
+        from PIL import ImageFont
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:  # Pillow < 10 has no size argument
+            return ImageFont.load_default()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _track_frame_b64(frame) -> tuple[str, float]:
+    """One webcam frame as (base64 JPEG, scale), shrunk to TRACK_DETECT_LONG_SIDE.
+
+    scale is what the tracker's coordinates must be multiplied by to land on the
+    full-size frame again.
+    """
+    img = frame if isinstance(frame, Image.Image) else Image.fromarray(frame)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    scale = 1.0
+    longest = max(img.width, img.height)
+    if TRACK_DETECT_LONG_SIDE and longest > TRACK_DETECT_LONG_SIDE:
+        ratio = TRACK_DETECT_LONG_SIDE / float(longest)
+        # BILINEAR, not LANCZOS: this runs every frame and detection does not
+        # benefit from the sharper filter.
+        img = img.resize(
+            (max(1, int(img.width * ratio)), max(1, int(img.height * ratio))),
+            Image.BILINEAR,
+        )
+        scale = 1.0 / ratio
+    buf = io.BytesIO()
+    # optimize=True costs a second pass over the image for a smaller file we do not
+    # need on loopback.
+    img.save(buf, format="JPEG", quality=TRACK_JPEG_QUALITY, optimize=False)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), scale
+
+
+def _track_worker() -> None:
+    """Encode and push whatever frame is pending, forever. One frame in flight."""
+    while True:
+        with _TRACK_WAKE:
+            while _TRACK_RUNNING and _TRACK_SLOT["frame"] is None:
+                _TRACK_WAKE.wait(0.25)
+            if not _TRACK_RUNNING:
+                return
+            frame = _TRACK_SLOT["frame"]
+            _TRACK_SLOT["frame"] = None
+        if frame is None:
+            continue
+        started = time.perf_counter()
+        try:
+            image_b64, scale = _track_frame_b64(frame)
+            events, error = _track_frame_events(image_b64)
+        except Exception as exc:  # noqa: BLE001
+            events, error, scale = None, str(exc), 1.0
+        faces = [] if error else _track_pick_faces(events)
+        with _TRACK_RESULT_LOCK:
+            _TRACK_RESULT.update(
+                faces=faces,
+                scale=scale,
+                error=error,
+                ms=(time.perf_counter() - started) * 1000.0,
+            )
+
+
+def _track_worker_start() -> None:
+    """Start the detection thread if it is not already running."""
+    global _TRACK_RUNNING, _TRACK_THREAD
+    if _TRACK_THREAD is not None and _TRACK_THREAD.is_alive():
+        return
+    _TRACK_RUNNING = True
+    _TRACK_THREAD = threading.Thread(target=_track_worker, name="tracker", daemon=True)
+    _TRACK_THREAD.start()
+
+
+def track_begin(threshold, attrs=None):
+    """Start (or restart) the tracker session and load the gallery database.
+
+    attrs is the Attributes checkbox group. Unticking every box does not merely hide
+    age/gender/emotion, it stops the tracker estimating them: the SDK reads whether to
+    run those estimators when the session starts, so the choice has to be made here and
+    the session restarted when it changes. That mirrors the reference demo, which binds
+    enable/disable_{age_gender,emotions}_estimation_on_stream to keys.
+    """
+    global _TRACK_NAMES, _TRACK_LAST
+    _TRACK_LAST = {"faces": []}
+    _TRACK_ATTR_CACHE.clear()
+    with _TRACK_RESULT_LOCK:
+        _TRACK_RESULT.update(faces=[], scale=1.0, error="", ms=0.0)
+    _TRACK_PANEL["at"] = 0.0          # refresh both panels on the next frame
+    with _TRACK_WAKE:
+        _TRACK_SLOT["frame"] = None
+    _track_worker_start()
+    success, data, _, message = _request(
+        "POST", "/api/tracker/start",
+        json={"threshold": float(threshold), "attributes": bool(attrs)}, track=False)
+    if not success:
+        _TRACK_NAMES = {}
+        return (f'<div class="fp-verdict bad"><strong>'
+                f'{esc(message or "Could not start the tracker")}</strong></div>',
+                _track_status(0, 0.0, 0.0))
+    names = data.get("names") or {}
+    _TRACK_NAMES = {str(key): value for key, value in names.items()}
+    persons = int(data.get("persons", 0))
+    info = ('<div class="fp-verdict idle"><strong>Tracker ready</strong>'
+            f'<div class="fp-detail">VideoWorker started &middot; gallery {persons:,} persons. '
+            'Allow webcam access to begin tracking.</div></div>')
+    return info, _track_status(0, 0.0, 0.0)
+
+
+def _track_frame_events(image_b64: str) -> tuple[list | None, str]:
+    """Push one frame and return (events, error). Soft-fails; never raises."""
+    try:
+        # A pooled session keeps the loopback connection open; a fresh connection per
+        # frame costs a TCP handshake on every frame.
+        response = _TRACK_SESSION.post(
+            f"{API}/api/tracker/frame", json={"image": image_b64}, timeout=30)
+        payload = response.json()
+    except requests.ConnectionError:
+        return None, f"The API server at {API} is not running. Start it with {START_HINT}."
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
+    if isinstance(payload, dict) and payload.get("success") is False:
+        return None, str(payload.get("message") or "Request failed")
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return (data if isinstance(data, list) else []), ""
+
+
+def _track_merge_attrs(faces: list[dict]) -> list[dict]:
+    """The tracker emits age/gender/emotion only on the frames the estimate is ready,
+    so cache them per track id and keep showing them on later frames."""
+    for face in faces:
+        tid = face.get("track_id")
+        if tid is None:
+            continue
+        cached = _TRACK_ATTR_CACHE.setdefault(tid, {})
+        for key in ("age", "gender", "emotion"):
+            value = face.get(key)
+            if value is not None and value != "":
+                cached[key] = value
+            elif key in cached:
+                face[key] = cached[key]
+    return faces
+
+
+def _track_pick_faces(events: list | None) -> list[dict]:
+    """Latest tracking event's faces; keep the previous ones if this poll had none."""
+    faces = None
+    for event in events or []:
+        if isinstance(event, dict) and event.get("event") == "tracking":
+            faces = [f for f in (event.get("faces") or []) if isinstance(f, dict)]
+    if faces is None:
+        return _TRACK_LAST.get("faces") or []
+    faces = _track_merge_attrs(faces)
+    _TRACK_LAST["faces"] = faces
+    return faces
+
+
+def _track_identity(face: dict) -> tuple[str, str, float | None]:
+    """(class, label, score): 'hit' in gallery, 'miss' not, 'pending' not searched yet."""
+    match = face.get("match")
+    if not isinstance(match, dict):
+        return "pending", "Searching\u2026", None
+    if match.get("matched"):
+        idx = match.get("person_index")
+        name = _TRACK_NAMES.get(str(idx)) or f"Person {idx}"
+        return "hit", name, match.get("score")
+    return "miss", "Not in gallery", None
+
+
+def _track_chips(face: dict, attrs: list[str]) -> list[str]:
+    chips: list[str] = []
+    if "Age" in attrs and face.get("age") is not None:
+        try:
+            chips.append(f"Age {float(face['age']):.0f}")
+        except (TypeError, ValueError):
+            pass
+    if "Gender" in attrs and face.get("gender"):
+        chips.append(str(face["gender"]))
+    if "Emotion" in attrs and face.get("emotion"):
+        chips.append(str(face["emotion"]))
+    return chips
+
+
+def _track_wrap(draw, chips: list[str], font, max_w: float) -> list[str]:
+    """Pack chips into lines no wider than max_w (long labels become multi-line)."""
+    lines: list[str] = []
+    current = ""
+    for chip in chips:
+        trial = chip if not current else f"{current}   {chip}"
+        if current and draw.textbbox((0, 0), trial, font=font)[2] > max_w:
+            lines.append(current)
+            current = chip
+        else:
+            current = trial
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _track_overlay(frame, faces: list[dict], draw_opts: list[str], attrs: list[str],
+                   scale: float = 1.0):
+    """Draw boxes, landmarks, pose and multi-line labels on a copy of the frame.
+
+    The tracker saw a shrunk frame, so its coordinates are multiplied by scale to land
+    on this full-size one.
+    """
+    from PIL import ImageDraw
+
+    if isinstance(frame, Image.Image):
+        img = frame.convert("RGB") if frame.mode != "RGB" else frame
+    else:
+        # Image.fromarray on an HxWx3 uint8 array is already RGB; converting would
+        # copy the whole frame again on every displayed frame.
+        img = Image.fromarray(frame)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+    # Shrink to display size before drawing, not after: the labels and boxes are then
+    # drawn once at the size they are shown, and nothing is rendered at pixels the
+    # browser will discard. Tracker coordinates fold into the same factor.
+    if TRACK_DISPLAY_HEIGHT and img.height > TRACK_DISPLAY_HEIGHT:
+        shrink = TRACK_DISPLAY_HEIGHT / float(img.height)
+        img = img.resize((max(1, int(img.width * shrink)),
+                          max(1, int(img.height * shrink))), Image.BILINEAR)
+        scale *= shrink
+    elif img is frame:
+        img = img.copy()          # never draw on the caller's image
+    draw = ImageDraw.Draw(img)
+    for face in faces:
+        region = face.get("faceRegion") or {}
+        try:
+            x = float(region.get("x", 0)) * scale
+            y = float(region.get("y", 0)) * scale
+            w = float(region.get("width", 0)) * scale
+            h = float(region.get("height", 0)) * scale
+        except (TypeError, ValueError):
+            continue
+        kind, name, score = _track_identity(face)
+        if face.get("weak"):
+            color = TRACK_WEAK_COLOR
+        elif kind == "hit":
+            color = TRACK_HIT_COLOR
+        else:
+            color = TRACK_BOX_COLOR
+        if "Bounding box" in draw_opts and w > 0 and h > 0:
+            draw.rectangle([x, y, x + w, y + h], outline=color, width=3)
+        if "Landmarks" in draw_opts:
+            for point in face.get("facePoints") or []:
+                if not isinstance(point, dict):
+                    continue
+                px, py = point.get("x"), point.get("y")
+                if px is None or py is None:
+                    continue
+                try:
+                    px, py = float(px) * scale, float(py) * scale
+                except (TypeError, ValueError):
+                    continue
+                draw.ellipse([px - 2, py - 2, px + 2, py + 2], fill=TRACK_DOT_COLOR)
+
+        labels: list[str] = []
+        if kind == "hit":
+            labels.append(f"{name} {score:.2f}" if score is not None else name)
+        elif kind == "miss":
+            labels.append("Unknown")
+        if "Track ID" in draw_opts and face.get("track_id") is not None:
+            labels.append(f"#{face['track_id']}")
+        if "Head pose" in draw_opts:
+            pose = face.get("facePose") or {}
+            try:
+                labels.append("YPR %.0f/%.0f/%.0f" % (
+                    float(pose.get("yaw", 0)), float(pose.get("pitch", 0)),
+                    float(pose.get("roll", 0))))
+            except (TypeError, ValueError):
+                pass
+        labels.extend(_track_chips(face, attrs))
+        if not labels:
+            continue
+        font = _track_font(max(16, min(30, int(h * 0.16) or 16)))
+        if font is None:
+            continue
+        max_w = min(max(w, 190.0), max(80.0, img.width - x - 4))
+        lines = _track_wrap(draw, labels, font, max_w)
+        box = draw.textbbox((0, 0), "Ag", font=font)
+        line_h = (box[3] - box[1]) + 5
+        total_h = line_h * len(lines) + 6
+        ty = y - total_h
+        if ty < 0:
+            ty = y + h + 4
+        text_w = max(draw.textbbox((0, 0), line, font=font)[2] for line in lines)
+        draw.rectangle([x, ty, x + text_w + 10, ty + total_h], fill=TRACK_TEXT_BG)
+        for i, line in enumerate(lines):
+            draw.text((x + 5, ty + 3 + i * line_h), line, fill=(255, 255, 255), font=font)
+    return img
+
+
+def _track_status(faces: int, fps: float, ms: float) -> str:
+    """Live status for the shared status bar: fps, latency and tracked-face count."""
+    times = (f'<span><em>FPS</em>{fps:.1f}</span>'
+             f'<span><em>Latency</em>{ms:.0f} ms</span>')
+    detail = f"{faces} face" + ("" if faces == 1 else "s") + " tracked"
+    return ('<div class="fp-status"><div class="fp-status-top">'
+            '<span class="fp-status-fn">Live tracker</span>'
+            f'<span class="fp-status-detail">{detail}</span></div>'
+            f'<div class="fp-status-times">{times}</div></div>')
+
+
+def _track_info(faces: list[dict], attrs: list[str], fps: float, error: str) -> str:
+    if error:
+        return f'<div class="fp-verdict bad"><strong>{esc(error)}</strong></div>'
+    if not faces:
+        return ('<div class="fp-verdict idle"><strong>No face</strong>'
+                '<div class="fp-detail">Point the camera at a face. Tracking and the gallery '
+                'match run live on this computer.</div></div>')
+    cards = []
+    for face in faces:
+        kind, label, score = _track_identity(face)
+        if kind == "hit":
+            text = esc(label) + (f" &middot; {score:.2f}" if score is not None else "")
+            badge = f'<span class="fp-tag-live">In gallery &middot; {text}</span>'
+        elif kind == "miss":
+            badge = '<span class="fp-tag-spoof">Not in gallery</span>'
+        else:
+            badge = '<span class="fp-tag-warn">Searching gallery&hellip;</span>'
+        tid = face.get("track_id")
+        tag = f'Track #{tid}' if tid is not None else 'Track'
+        chips = "".join(f'<span class="fp-count">{esc(c)}</span>'
+                        for c in _track_chips(face, attrs))
+        cards.append(f'<div class="fp-face"><p class="fp-label">{esc(tag)}</p>'
+                     f'<div class="fp-counts">{badge}{chips}</div></div>')
+    head = (f'<div class="fp-verdict ok"><strong>{len(faces)} face'
+            f'{"" if len(faces) == 1 else "s"}</strong>'
+            f'<div class="fp-detail">Tracking live &middot; {fps:.1f} fps</div></div>')
+    return head + "".join(cards)
+
+
+def track(frame, draw_opts, attrs):
+    """Webcam stream handler: returns (overlay image, info HTML, status-bar HTML).
+
+    Never waits for the tracker. The frame is handed to the detection thread and the
+    overlay is drawn from the most recent results, so the displayed frame rate is set
+    by the camera and the drawing cost alone.
+    """
+    draw_opts = draw_opts or []
+    attrs = attrs or []
+    fps = _track_mark()
+    if frame is None:
+        return None, _track_info([], attrs, fps, ""), _track_status(0, fps, 0.0)
+
+    _track_worker_start()
+    with _TRACK_WAKE:
+        # Newest frame wins: an unprocessed older frame is dropped rather than queued.
+        _TRACK_SLOT["frame"] = frame
+        _TRACK_WAKE.notify()
+
+    with _TRACK_RESULT_LOCK:
+        faces = _TRACK_RESULT["faces"]
+        scale = _TRACK_RESULT["scale"]
+        error = _TRACK_RESULT["error"]
+        ms = _TRACK_RESULT["ms"]
+
+    overlay = _track_overlay(frame, faces, draw_opts, attrs, scale)
+
+    # The two panels are a readout, not animation: rebuilding and shipping both as
+    # component updates 25 times a second costs more than it tells anyone. Refresh them
+    # a few times a second and skip them on the frames in between, so a frame usually
+    # sends one image and nothing else.
+    now = time.perf_counter()
+    if now - _TRACK_PANEL["at"] < TRACK_PANEL_EVERY and _TRACK_PANEL["at"]:
+        return overlay, gr.skip(), gr.skip()
+    _TRACK_PANEL["at"] = now
+    return overlay, _track_info(faces, attrs, fps, error), _track_status(len(faces), fps, ms)
+
+
 # ---------------------------------------------------------------- layout
 
 
@@ -1133,6 +1584,47 @@ with gr.Blocks(title="FacePlugin Face Recognition", fill_width=True) as demo:
                          [id_result, identify_state, id_enroll, id_enroll_msg]).then(status_html, outputs=[status])
             id_enroll_btn.click(enroll_from_identify, [probe, id_name], [id_enroll, id_enroll_msg]).then(
                 status_html, outputs=[status])
+
+        # ---- Tracker (live)
+        with gr.Tab("Tracker", visible=HAS_GALLERY) as tracker_tab:
+            info("Tracks faces in real time with the SDK's VideoWorker tracker "
+                 "(<code>FaceSDK_vw_*</code> via <code>/api/tracker</code>). Each face keeps a stable "
+                 "track id and is searched against the enrollment gallery as it moves. Turn each "
+                 "overlay and attribute on or off while the camera runs. Frames stay on this computer.")
+            with gr.Row(equal_height=False):
+                with gr.Column(scale=5, elem_classes=["fp-panel"]):
+                    track_in = gr.Image(sources=["webcam"], streaming=True, type="numpy",
+                                        label="Webcam", height=360)
+                    track_thr = gr.Slider(0.50, 0.99, value=0.67, step=0.01, label="Match threshold")
+                    track_draw = gr.CheckboxGroup(TRACK_DRAW, value=TRACK_DRAW, label="Overlays")
+                    track_attrs = gr.CheckboxGroup(TRACK_ATTR_LABELS, value=TRACK_ATTR_LABELS,
+                                                   label="Attributes (each controllable)")
+                with gr.Column(scale=7, elem_classes=["fp-panel"]):
+                    # format="jpeg" is the single biggest win here. An Image output
+                    # defaults to WebP, and Gradio encodes every streamed frame and
+                    # writes it to a temp file the browser then fetches over HTTP.
+                    # Measured: WebP at 1280x720 is ~75 ms a frame, a ~13 fps ceiling
+                    # before anything else; JPEG at display size is ~1 ms and ~18 KB.
+                    track_out = gr.Image(label="Live tracking", height=360,
+                                         interactive=False, format="jpeg")
+                    track_info = gr.HTML(
+                        '<div class="fp-verdict idle"><strong>Camera off</strong>'
+                        '<div class="fp-detail">Open this tab and allow webcam access to start tracking.</div></div>')
+            tracker_tab.select(track_begin, [track_thr, track_attrs], [track_info, status])
+            track_thr.change(track_begin, [track_thr, track_attrs], [track_info, status])
+            # Turning every attribute off has to restart the session, because that is
+            # when the SDK decides whether to run the estimators at all.
+            track_attrs.change(track_begin, [track_thr, track_attrs], [track_info, status])
+            # stream_every caps the displayed frame rate; 0.15 pinned it at ~6.7 fps.
+            # Detection runs on its own thread now, so the handler only draws and this
+            # can sit at the reference demo's 25 fps camera limit. concurrency_limit=1
+            # keeps Gradio from stacking handlers when a frame takes longer than the
+            # interval.
+            track_in.stream(track, [track_in, track_draw, track_attrs],
+                            [track_out, track_info, status],
+                            stream_every=TRACK_STREAM_EVERY,
+                            concurrency_limit=1,
+                            show_progress="hidden")
 
         # ---- Gallery
         with gr.Tab("Gallery", visible=HAS_GALLERY) as gallery_tab:

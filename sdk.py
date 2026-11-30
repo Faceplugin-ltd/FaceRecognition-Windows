@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -333,3 +334,65 @@ def quality_faces(image: str) -> list[dict]:
 def liveness_faces(image: str) -> list[dict]:
     """Not available in this edition."""
     return []
+# ---------------------------------------------------------------- live tracker (VideoWorker)
+#
+# Thin ctypes wrappers over the SDK's realtime tracker. The engine keeps the
+# session state, so these must run in the process that activated the license
+# (the API server). See app.py POST /api/tracker/{start,frame,stop}.
+
+_vw_start = _opt_sym("FaceSDK_vw_start", ctypes.c_int, [ctypes.c_float])
+_vw_stop = _opt_sym("FaceSDK_vw_stop", ctypes.c_int, [])
+_vw_set_database = _opt_sym("FaceSDK_vw_set_database", ctypes.c_int, [ctypes.c_char_p])
+_vw_add_frame = _opt_sym("FaceSDK_vw_add_frame", ctypes.c_int, [ctypes.c_char_p, ctypes.c_char_p])
+_vw_poll_events = _opt_sym("FaceSDK_vw_poll_events", ctypes.c_int, [ctypes.c_char_p])
+
+# True when this runtime exports the realtime tracker.
+HAS_TRACKER = all(
+    fn is not None
+    for fn in (_vw_start, _vw_stop, _vw_set_database, _vw_add_frame, _vw_poll_events)
+)
+
+_EVENTS_BUF = 8 * 1024 * 1024
+# Allocated once: the tracker polls every frame and an 8 MB allocation per frame is
+# pure overhead. Only the tracker touches it, and the API serialises tracker calls.
+_EVENTS_OUT = ctypes.create_string_buffer(_EVENTS_BUF)
+_EVENTS_LOCK = threading.Lock()
+
+
+def vw_start(threshold: float) -> int:
+    """Open a tracking session. 0 on success."""
+    if _vw_start is None:
+        return 1
+    return int(_vw_start(ctypes.c_float(float(threshold))))
+
+
+def vw_stop() -> int:
+    if _vw_stop is None:
+        return 1
+    return int(_vw_stop())
+
+
+def vw_set_database(json_text: str) -> int:
+    """Load the 1:N database: {"score_threshold", "people": [{"id", "feature"}]}."""
+    if _vw_set_database is None:
+        return 1
+    return int(_vw_set_database(_b(json_text)))
+
+
+def vw_add_frame(image: str) -> str:
+    """Push one frame (base64 image). Returns the SDK status JSON."""
+    if _vw_add_frame is None:
+        return json.dumps({"status": -1, "message": "tracker not available"})
+    image_b = _fit_b64(image)
+    out = _out(image_b)
+    _vw_add_frame(image_b, out)
+    return out.value.decode("utf-8", errors="replace")
+
+
+def vw_poll_events() -> str:
+    """Return {"status", "message", "data": [events]} accumulated since the last poll."""
+    if _vw_poll_events is None:
+        return json.dumps({"status": 0, "message": "COMPLETED", "data": []})
+    with _EVENTS_LOCK:
+        _vw_poll_events(_EVENTS_OUT)
+        return _EVENTS_OUT.value.decode("utf-8", errors="replace")

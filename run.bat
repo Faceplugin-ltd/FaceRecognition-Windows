@@ -23,6 +23,7 @@ exit /b 1
 :ready
 if not defined LICENSE set "LICENSE=%~dp0license.txt"
 if not defined PORT set "PORT=8092"
+if not defined FACEPLUGIN_TRACK_ATTRIBUTES set "FACEPLUGIN_TRACK_ATTRIBUTES=1"
 set "PATH=%~dp0lib\cpu;%PATH%"
 
 echo Starting Face Recognition API on port %PORT% ...

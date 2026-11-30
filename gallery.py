@@ -772,3 +772,24 @@ def find_similar(threshold: float | None = None, limit: int = DEFAULT_PAIR_LIMIT
             for score, a, b in pairs[:limit]
         ],
     }
+# ---------------------------------------------------------------- live tracker database
+
+
+def tracker_database(score_threshold: float = 0.67) -> dict:
+    """The enrolled gallery as a VideoWorker 1:N database.
+
+    Returns {"score_threshold", "people": [{"id": person_id, "feature": b64}, ...],
+    "names": {person_id: name}}. One element per enrolled face; a match event's
+    person_index is the person_id, so names map it straight back to a person.
+    """
+    people: list[dict] = []
+    names: dict[int, str] = {}
+    for row in _faces_cache():
+        people.append(
+            {
+                "id": int(row["person_id"]),
+                "feature": base64.b64encode(row["raw"]).decode("ascii"),
+            }
+        )
+        names[int(row["person_id"])] = row["name"]
+    return {"score_threshold": float(score_threshold), "people": people, "names": names}

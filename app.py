@@ -44,6 +44,10 @@ MAX_UPLOAD_MB = float(os.environ.get("FACESDK_MAX_UPLOAD_MB", "20"))
 _import_root = os.environ.get("FACESDK_IMPORT_ROOT", "").strip()
 IMPORT_ROOT = Path(_import_root).resolve() if _import_root else None
 
+# Make the realtime tracker (VideoWorker) estimate age, gender and emotion.
+# The SDK reads this when the tracking session starts.
+os.environ.setdefault("FACEPLUGIN_TRACK_ATTRIBUTES", "1")
+
 log = logging.getLogger("face_recognition")
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = int(MAX_UPLOAD_MB * 1024 * 1024)
@@ -421,6 +425,52 @@ def similar():
         _number(body, "threshold"),
         _number(body, "limit", gallery.DEFAULT_PAIR_LIMIT, kind=int),
     ))
+
+
+# ---------------------------------------------------------------- live tracker (VideoWorker)
+# A realtime tracking session lives in this process (it holds the SDK engine).
+# The demo's Tracker tab drives it frame by frame.
+
+
+@route("/tracker/start", ["POST"])
+def tracker_start():
+    require_recognition()
+    body = _body()
+    threshold = _number(body, "threshold", 0.67)
+    # The SDK reads FACEPLUGIN_TRACK_ATTRIBUTES when the tracking session starts and
+    # sizes the age/gender and emotion estimation thread pools from it, so a caller that
+    # does not want those estimates must say so before vw_start, not merely hide them.
+    # Default on, which is what the launchers set, so existing callers are unaffected.
+    attributes = body.get("attributes", True)
+    os.environ["FACEPLUGIN_TRACK_ATTRIBUTES"] = "1" if attributes else "0"
+    if sdk.vw_start(float(threshold)) != 0:
+        raise ApiError(-1, "Could not start the tracker (not supported by this build)")
+    database = gallery.tracker_database(float(threshold))
+    sdk.vw_set_database(json.dumps(
+        {"score_threshold": float(threshold), "people": database["people"]}))
+    return ok(
+        {
+            "threshold": float(threshold),
+            "attributes": bool(attributes),
+            "persons": len(database["names"]),
+            "faces": len(database["people"]),
+            "names": database["names"],
+        },
+        "Tracker started",
+    )
+
+
+@route("/tracker/frame", ["POST"])
+def tracker_frame():
+    require_recognition()
+    sdk.vw_add_frame(_image(_body()))
+    return sdk_json(sdk.vw_poll_events())
+
+
+@route("/tracker/stop", ["POST"])
+def tracker_stop():
+    sdk.vw_stop()
+    return ok({"stopped": True}, "Tracker stopped")
 
 
 # ---------------------------------------------------------------- docs
