@@ -315,8 +315,75 @@ def metrics_html(items: list[tuple[str, str]]) -> str:
     return f'<div class="fp-metrics">{cells}</div>'
 
 
+def _prepare_demo_server() -> None:
+    """Keep Gradio from aborting a frame fetch.
+
+    A webcam frame is a file the browser asks for and often cancels when the next
+    frame is ready. Gradio's Brotli middleware and Starlette's file response both
+    promise a Content-Length, then send fewer bytes, which uvicorn reports as
+    "Response content shorter than Content-Length". On Windows the cancelled
+    socket then raises ConnectionResetError in the event-loop callback.
+    """
+    if getattr(_prepare_demo_server, "done", False):
+        return
+    _prepare_demo_server.done = True  # type: ignore[attr-defined]
+
+    import asyncio
+
+    import anyio
+    import gradio.routes as routes
+    from starlette.datastructures import MutableHeaders
+    from starlette.responses import FileResponse
+
+    class _PlainMiddleware:
+        def __init__(self, app, **kwargs):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            await self.app(scope, receive, send)
+
+    routes.BrotliMiddleware = _PlainMiddleware  # type: ignore[misc]
+
+    async def _send_file(self, send, send_header_only, send_pathsend):
+        if send_header_only or send_pathsend:
+            return await _send_file.original(self, send, send_header_only, send_pathsend)  # type: ignore[attr-defined]
+        async with await anyio.open_file(self.path, mode="rb") as file:
+            body = await file.read()
+        headers = MutableHeaders(raw=self.raw_headers)
+        headers["content-length"] = str(len(body))
+        await send({
+            "type": "http.response.start",
+            "status": self.status_code,
+            "headers": self.raw_headers,
+        })
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    _send_file.original = FileResponse._handle_simple  # type: ignore[attr-defined]
+    FileResponse._handle_simple = _send_file  # type: ignore[method-assign]
+
+    _run_forever = asyncio.BaseEventLoop.run_forever
+
+    def _run_forever_quiet(self):
+        previous = self.get_exception_handler()
+
+        def _handler(loop, context):
+            exc = context.get("exception")
+            if isinstance(exc, (ConnectionResetError, ConnectionAbortedError)):
+                return
+            if previous is not None:
+                previous(loop, context)
+            else:
+                loop.default_exception_handler(context)
+
+        self.set_exception_handler(_handler)
+        return _run_forever(self)
+
+    asyncio.BaseEventLoop.run_forever = _run_forever_quiet  # type: ignore[method-assign]
+
+
 def launch(demo: gr.Blocks, port: int, *, server_name: str = "127.0.0.1", **kwargs) -> None:
     """Launch with the FacePlugin theme."""
+    _prepare_demo_server()
     demo.launch(server_name=server_name, server_port=port, css=THEME_CSS, head=HEAD_JS, **kwargs)
 
 

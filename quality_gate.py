@@ -51,8 +51,8 @@ def _flag(value) -> bool:
 def face_box(region) -> dict:
     """Face box as {x, y, width, height}.
 
-    The fast SDK sends that object. The Plus engine sends the vendor roi:
-    two corners, either {x, y} points or [x, y] pairs, or four numbers
+    The fast SDK sends that object. The Plus engine sends two corners:
+    either {x, y} points or [x, y] pairs, or four numbers
     [x, y, width, height].
     """
     if isinstance(region, dict):

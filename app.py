@@ -44,9 +44,9 @@ MAX_UPLOAD_MB = float(os.environ.get("FACESDK_MAX_UPLOAD_MB", "20"))
 _import_root = os.environ.get("FACESDK_IMPORT_ROOT", "").strip()
 IMPORT_ROOT = Path(_import_root).resolve() if _import_root else None
 
-# Make the realtime tracker (VideoWorker) estimate age, gender and emotion.
+# The realtime tracker does not estimate age, gender or emotion.
 # The SDK reads this when the tracking session starts.
-os.environ.setdefault("FACEPLUGIN_TRACK_ATTRIBUTES", "1")
+os.environ["FACEPLUGIN_TRACK_ATTRIBUTES"] = "0"
 
 log = logging.getLogger("face_recognition")
 app = Flask(__name__)
@@ -437,12 +437,9 @@ def tracker_start():
     require_recognition()
     body = _body()
     threshold = _number(body, "threshold", 0.67)
-    # The SDK reads FACEPLUGIN_TRACK_ATTRIBUTES when the tracking session starts and
-    # sizes the age/gender and emotion estimation thread pools from it, so a caller that
-    # does not want those estimates must say so before vw_start, not merely hide them.
-    # Default on, which is what the launchers set, so existing callers are unaffected.
-    attributes = body.get("attributes", True)
-    os.environ["FACEPLUGIN_TRACK_ATTRIBUTES"] = "1" if attributes else "0"
+    # Age, gender and emotion are not part of a tracking frame. The SDK sizes those
+    # estimator threads from this variable at session start, so it has to be off here.
+    os.environ["FACEPLUGIN_TRACK_ATTRIBUTES"] = "0"
     if sdk.vw_start(float(threshold)) != 0:
         raise ApiError(-1, "Could not start the tracker (not supported by this build)")
     database = gallery.tracker_database(float(threshold))
@@ -451,7 +448,7 @@ def tracker_start():
     return ok(
         {
             "threshold": float(threshold),
-            "attributes": bool(attributes),
+            "attributes": False,
             "persons": len(database["names"]),
             "faces": len(database["people"]),
             "names": database["names"],

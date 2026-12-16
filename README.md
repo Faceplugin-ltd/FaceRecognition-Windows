@@ -15,11 +15,11 @@ Jump: [Quick start](#quick-start) · [Get the runtime](#get-the-runtime) · [Sta
 
 - [ ] Clone [FaceRecognition-Windows](https://github.com/Faceplugin-ltd/FaceRecognition-Windows)
 - [ ] Download the **Lite** or **Plus** runtime from [Releases](https://github.com/Faceplugin-ltd/FaceRecognition-Windows/releases/tag/latest) into `lib\cpu\` — [Get the runtime](#get-the-runtime)
-- [ ] `pip install -r requirements.txt` then `run.bat` — API on **8092**
+- [ ] `pip install -r requirements.txt` then `python app.py` — API on **8092**
 - [ ] Copy the machine code from the terminal (or `GET /api/machinecode`)
 - [ ] [Contact us](#contact) for a license key → paste it at the prompt, or `POST /api/activate`
 - [ ] Enroll your people, then **identify any face against all of them** — [1:N identification](#1n-identification)
-- [ ] Try it with Swagger (`/docs`), Postman, curl, or the Gradio demo on **9092** (`run_demo.bat`)
+- [ ] Try it with Swagger (`/docs`), Postman, curl, or the Gradio demo on **9092** (`python demo.py`)
 
 No Docker on Windows. For Docker, use [FaceRecognition-Docker](https://github.com/Faceplugin-ltd/FaceRecognition-Docker).
 
@@ -108,25 +108,31 @@ cd FaceRecognition-Windows
 3. Extract it and put every file **directly** into `.\lib\cpu\` — not inside a nested subfolder.
 
 ```text
-FaceRecognition-Windows/
-└── lib/
-    └── cpu/
+Face-Recognition-Windows/
+└── lib/cpu/
         ├── FaceRecognitionSDK.dll
-        ├── facerec.dll
         ├── onnxruntime.dll
-        ├── far.fpk
-        └── ... (OpenCV, OpenSSL, and VC++ runtime DLLs from the archive)
+        ├── onnxruntime_providers_shared.dll
+        └── fpmodels/
+                ├── det.fpx
+                ├── lmk.fpx
+                ├── attr.fpx
+                └── recog.fpx
 ```
+
+Recognition-only servers need these four models. No `.dll.a`, source, validation pack, or development key belongs in this repository.
 
 Wrong layout: `lib\cpu\SomeFolder\FaceRecognitionSDK.dll` (a nested folder breaks local runs).
 
 ```bat
 dir lib\cpu\FaceRecognitionSDK.dll
-dir lib\cpu\facerec.dll
-dir lib\cpu\far.fpk
+dir lib\cpu\fpmodels\det.fpx
+dir lib\cpu\fpmodels\lmk.fpx
+dir lib\cpu\fpmodels\attr.fpx
+dir lib\cpu\fpmodels\recog.fpx
 ```
 
-The VC++ runtime DLLs ship **inside** `lib\cpu\`, so you do not need to install `vcredist`. `run.bat` puts `lib\cpu` on `PATH`.
+The VC++ runtime DLLs ship **inside** `lib\cpu\`, so you do not need to install `vcredist`. `python app.py` puts `lib\cpu` on `PATH`.
 
 ## Start the API
 
@@ -134,7 +140,7 @@ You can start **without** a license — the server prints your machine code on s
 
 ```bat
 pip install -r requirements.txt
-run.bat
+python app.py
 ```
 
 API: **http://127.0.0.1:8092**
@@ -153,7 +159,7 @@ Licenses are **offline** and bound to your machine. Offline cryptography is pre-
 4. **Activate** with the license key:
 
 ```bat
-:: After run.bat, paste the license key at the terminal prompt. You can try 3 times.
+:: After python app.py, paste the license key at the terminal prompt. You can try 3 times.
 
 :: Or paste the license key into .\license.txt (overwrite the file), then:
 
@@ -268,7 +274,7 @@ A local FacePlugin Face Recognition demo in the browser. The API must already be
 
 ```bat
 pip install -r requirements-demo.txt
-run_demo.bat
+python demo.py
 ```
 
 Open **http://127.0.0.1:9092**. Sample images, when present, are in `assets/examples/samples/`.
@@ -300,22 +306,22 @@ Two ways to call the same engine. Full protocol: [https://doc.faceplugin.com](ht
 
 | Path | When to use |
 | ---- | ----------- |
-| **HTTP API** (`run.bat`) | Any language. Keep the API running and send images to it. |
+| **HTTP API** (`python app.py`) | Any language. Keep the API running and send images to it. |
 | **`sdk.py`** | Python on the **same** Windows machine as `lib\cpu\`. No HTTP hop. |
 
 **HTTP (any language)**
 
-1. Start the API with `run.bat` and activate it once.
+1. Start the API with `python app.py` and activate it once.
 2. Call `/api/v1/detect`, `/api/v1/quality`, `/api/v1/match`, `/api/v1/identify`, `/api/v1/persons`, … Images go as base64 JSON or as form-data files.
 3. Check every response for the error codes listed under [Try it](#try-it).
 
 **Python in-process**
 
 1. Copy [`sdk.py`](sdk.py) and `lib\cpu\` into your project.
-2. Put `lib\cpu` on `PATH` (that is all `run.bat` does).
+2. Run `python app.py`. `sdk.py` puts `lib\cpu` on `PATH` before it loads the library.
 3. Call `get_machine_code` → `activate` → `init_sdk`, then the recognition calls.
 
-The Gradio demo (`demo.py` / `run_demo.bat`) is a local test UI. You do not need it in production.
+The Gradio demo (`demo.py` / `python demo.py`) is a local test UI. You do not need it in production.
 
 ## About SDK
 
