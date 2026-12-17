@@ -14,7 +14,7 @@ Jump: [Quick start](#quick-start) · [Get the runtime](#get-the-runtime) · [Sta
 ## Quick start
 
 - [ ] Clone [FaceRecognition-Windows](https://github.com/Faceplugin-ltd/FaceRecognition-Windows)
-- [ ] Download the **Lite** or **Plus** runtime from [Releases](https://github.com/Faceplugin-ltd/FaceRecognition-Windows/releases/tag/latest) into `lib\cpu\` — [Get the runtime](#get-the-runtime)
+- [ ] Download `runtime.zip` from [Releases](https://github.com/Faceplugin-ltd/FaceRecognition-Windows/releases/tag/latest) and extract it into `lib\cpu\` — [Get the runtime](#get-the-runtime)
 - [ ] `pip install -r requirements.txt` then `python app.py` — API on **8092**
 - [ ] Copy the machine code from the terminal (or `GET /api/machinecode`)
 - [ ] [Contact us](#contact) for a license key → paste it at the prompt, or `POST /api/activate`
@@ -90,12 +90,7 @@ You do **not** need a license to start the API. Product endpoints unlock after y
 
 **[Download the runtime from Releases](https://github.com/Faceplugin-ltd/FaceRecognition-Windows/releases/tag/latest)**
 
-The release holds **two editions**. Pick one — both expose the same API and the same file layout.
-
-| Edition | Use it for |
-| ------- | ---------- |
-| **Lite** | The standard recognition engine |
-| **Plus** | The premium engine, for higher-accuracy deployments |
+The release holds one archive, **`runtime.zip`**.
 
 1. Clone the repo (if you have not already):
 
@@ -104,7 +99,7 @@ git clone https://github.com/Faceplugin-ltd/FaceRecognition-Windows.git
 cd FaceRecognition-Windows
 ```
 
-2. Open the release page above and download the Lite **or** Plus Windows archive.
+2. Open the release page above and download **`runtime.zip`**.
 3. Extract it and put every file **directly** into `.\lib\cpu\` — not inside a nested subfolder.
 
 ```text

@@ -528,7 +528,7 @@
                   },
                   "liveness_check": {
                     "type": "boolean",
-                    "description": "Check liveness before identification (Plus edition)"
+                    "description": "Check liveness before identification"
                   }
                 }
               }
